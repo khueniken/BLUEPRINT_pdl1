@@ -1,0 +1,694 @@
+---
+title: "BLUEPRINT PathAI Analysis"
+author: "Katrina Hueniken"
+date: "Report generated `r format(Sys.Date(), '%b %d %Y')`"
+format: docx
+---
+  
+```{r, include=F}
+rm(list=ls())
+library(tidyverse)
+library(readxl)
+library(janitor)
+library(knitr)
+library(stringr)
+library(tidyr)
+library(dplyr)
+library(openxlsx)
+library(reportRmd)
+library(tictoc)
+opts_chunk$set(echo=FALSE)
+
+pdl1 <- read_excel("PDL1_Features (1).xlsx")                                                                    
+qc <- read_excel("QC_Results.xlsx")
+  
+sheets_bp <- excel_sheets("Compiled Scores BP2B.xlsx")
+bp2b_list <- vector(mode = "list", length = length(sheets_bp))
+
+for (i in 1:length(sheets_bp)){
+  bp2b_list[[i]] <- read.xlsx(
+    "Compiled Scores BP2B.xlsx",
+    sheet=i) |> clean_names()
+}
+
+names(bp2b_list) <- sheets_bp
+
+linkage <- bp2b_list[[6]][-1,]
+names(linkage)[1:3] <- c("StarLIMS ID","Patient ID","CaseID")
+
+pdl1_long <- pdl1 |> pivot_longer(3:817, values_drop_na = T) |> 
+  separate(col="name", sep="_", into=c("name","array")) |> 
+  mutate(array = str_trim(array)) |> 
+  filter(!is.na(array)) 
+
+pdl1_long_slide_ids <- pdl1_long |> filter(array == "ID") |> 
+  select("Case ID","name","value") |> pivot_wider(names_from=name, values_from=value)  
+
+pdl1_long <- pdl1_long |> filter(array != "ID") |> pivot_wider(names_from=name, values_from=value)
+
+linkage_pathai <- pdl1_long[,1:3]
+
+# Merge in case IDs
+linkage$`Case ID` <- gsub("C","",linkage$`StarLIMS ID`)
+
+# looks like all have leading zeroes:
+table(nchar(linkage_pathai$`Case ID`))
+table(nchar(linkage$`Case ID`))
+
+# Merge:
+head(linkage)
+head(linkage_pathai)
+
+linkage_all <- inner_join(linkage, linkage_pathai, by="Case ID")
+
+reformat_bp2b <- function(sheetnum, assayname){
+  tmp <- data.frame(rater=names(bp2b_list[[sheetnum]])) |> 
+    mutate(rater = ifelse(grepl("[Xx]+[0-9]",rater), NA, rater)) |> tidyr::fill(rater)
+  names(bp2b_list[[sheetnum]]) <- paste(bp2b_list[[sheetnum]][1,], tmp$rater, sep="&&")
+  names(bp2b_list[[sheetnum]])[1] <- "Case Name"
+
+  bp2b_list[[sheetnum]][-1,] |> pivot_longer(2:ncol(bp2b_list[[sheetnum]])) |> 
+    separate(col="name", sep="&&", into=c("name", "rater")) |> 
+    pivot_wider(names_from=name, values_from=value) |> clean_names() |> 
+    mutate(assay=assayname)
+}
+
+# PD-L1 A	22C3
+# PD-L1 B	28-8
+# PD-L1 C	73-10
+# PD-L1 D	SP142
+# PD-L1 E SP263
+
+bp2b_all <- rbind(reformat_bp2b(1, "22C3"),
+                  reformat_bp2b(2, "28-8"),
+                  reformat_bp2b(3, "73-10"),
+                  reformat_bp2b(4, "SP142"),
+                  reformat_bp2b(5, "SP263"))
+
+bp2b_all$tps <- as.numeric(bp2b_all$tps)
+
+tps_pathai <- pdl1_long[,c(
+  "Slide ID","Case ID","array","TOTAL [CANCER CELLS] IN [TUMOR]",
+  "TOTAL [PDL1 POSITIVE CANCER CELLS] IN [TUMOR]",
+  "COUNT PROP [[PDL1 POSITIVE CANCER CELLS] OVER [CANCER CELLS]] IN [TUMOR]")] |> 
+  left_join(linkage_all[,c("Slide ID","Case ID","CaseID","array")]) |> 
+  rename(assay=array, case_name=CaseID, 
+         tps=`COUNT PROP [[PDL1 POSITIVE CANCER CELLS] OVER [CANCER CELLS]] IN [TUMOR]`) |> 
+  mutate(case_name = gsub("case", "Case", case_name),
+         tps=tps*100,
+         rater = "PathAI",
+         assay = gsub("PD-L1 ","", assay))
+
+tps_all <- bind_rows(
+  tps_pathai |> select(case_name, rater, assay, tps), 
+  bp2b_all |> select(case_name, rater, assay, tps))
+
+```
+
+# Data Preparation:
+
+Using TPS scores from each individual pathologist on each of five arrays:
+
+* PD-L1 A	22C3
+* PD-L1 B	28-8
+* PD-L1 C	73-10
+* PD-L1 D	SP142
+* PD-L1 E SP263
+
+For PathAI scores, using the column `COUNT PROP [[PDL1 POSITIVE CANCER CELLS] OVER [CANCER CELLS]] IN [TUMOR]`. 
+# 5.1. Approach (Independent for Each Clone)
+
+*	Leave-One-Out Consensus: Consensus is defined as the median PD-L1 score assigned by all BLUEPRINT pathologists minus the left-out pathologist's score. This will be performed for every pathologist.
+
+*	Endpoint Definition:
+  * `EndpointManual`: Average metric (e.g., ICC) for each pathologist compared to the consensus.
+  * `EndpointAIM-PDL1`: Metric (e.g., ICC) for AIM-PDL1 against the consensus.
+
+* Non-Inferiority Definition: AIM-PDL1 will be considered non-inferior if `EndpointAIM-PDL1 - EndpointManual < -0.1`. This means the AIM-PDL1 endpoint metric (e.g., ICC) is less than 0.1 away from the average pathologist's endpoint for that metric.
+
+* Statistical Significance: A p-value and confidence interval will be calculated for the inferiority margin via bootstrapping on slide IDs (e.g., 2000 iterations). For each iteration, `EndpointAIM-PDL1 - EndpointManual` will be recorded. The p-value will be the number of iterations where `EndpointAIM-PDL1 - EndpointManual ≤ -0.1`.
+
+KH added: approximately half of all ratings from pathologists are exactly zero, which inflates agreement statistics. Therefore, presenting these statistics two ways, 1) in all samples, and 2) in ONLY the samples rated >0 by at least five raters (including pathAI). 
+
+Intra-class correlations were measured using a two-way, single-rater model measuring absolute agreement. I used the ‘irr’ package in R. 
+
+References:
+
+* Bartko, J.J. (1966). The intraclass correlation coefficient as a measure of reliability. Psychological Reports, 19, 3-11.
+* McGraw, K.O., & Wong, S.P. (1996), Forming inferences about some intraclass correlation coefficients. Psychological Methods, 1, 30-46.
+* Shrout, P.E., & Fleiss, J.L. (1979), Intraclass correlation: uses in assessing rater reliability. Psychological Bulletin, 86, 420-428.
+
+```{r}
+
+icc_list <- vector(mode = "list", length = 120)
+i=0
+
+for (rater_i in unique(tps_all$rater)){
+  for (assay_j in unique(tps_all$assay)){
+    i=i+1
+    # join median of all other ratings with rater i:
+    tmp <- full_join(
+      tps_all |> filter(!rater %in% c(rater_i,"PathAI") & assay == assay_j) |> group_by(case_name) |> 
+        summarize(n=sum(!is.na(tps)), median_tps=median(tps, na.rm=T), .groups="keep"),
+      
+        tps_all |> filter(rater == rater_i & assay == assay_j) |> select(case_name, tps),
+        by = join_by(case_name)) |> 
+      filter(!is.na(tps))
+  
+    # absolute agreement, rater i vs consensus:
+    icc_list[[i]] <- list(
+      "icc"=irr::icc(tmp[,c("median_tps","tps")], model="twoway", type="agreement", unit="single"),
+      "assay"=assay_j,
+      "rater"=rater_i)
+  }
+}
+
+combine_iccs_fxn <- function(listobj){
+  tmp_icc <- sprintf("%0.2f",c(listobj$icc$value, listobj$icc$lbound, listobj$icc$ubound))
+  c(listobj$assay, listobj$rater, listobj$icc$value, 
+    paste0(tmp_icc[1], " (", tmp_icc[2], ",", tmp_icc[3], ")"))
+}
+
+iccs_allraters <- data.frame(do.call(rbind, lapply(icc_list, combine_iccs_fxn)))
+names(iccs_allraters) <- c("assay","rater","icc_stat","ICC_95_CI")
+iccs_allraters$icc_stat <- as.numeric(iccs_allraters$icc_stat)
+
+kable(iccs_allraters |> select(!icc_stat) |> 
+        pivot_wider(names_from=assay, values_from=ICC_95_CI),
+      caption="Intra-class correlations, Leave-One-Out Consensus")
+
+# Endpoint manual: average ICC across pathologists, per assay:
+kable(iccs_allraters |> mutate(group=ifelse(rater=="PathAI", "PathAI", "BP")) |> group_by(assay, group) |> 
+  summarize(avg_icc = mean(icc_stat, na.rm=T)) |> 
+  pivot_wider(names_from=group, values_from=avg_icc) |> 
+  mutate(`PathAI - BP` = PathAI - BP), digits=3,
+  caption="Comparison of average BP ICCs (EndpointManual) to PathAI ICCs (EndpointAIM-PDL1)")
+ 
+```
+
+```{r, eval=T}
+# Pre-calculate dimensions
+n_boot <- 5000
+tps_ids <- unique(tps_all$case_name)
+raters <- unique(tps_all$rater)
+assays <- unique(tps_all$assay)
+n_combinations <- length(raters) * length(assays)
+i=0
+
+# Pre-allocate a data frame (much more efficient than a list of lists)
+results <- data.frame(
+  icc = numeric(n_boot * n_combinations),
+  assay = character(n_boot * n_combinations),
+  rater = character(n_boot * n_combinations),
+  bootstrap_no = integer(n_boot * n_combinations),
+  stringsAsFactors = FALSE
+)
+tic() 
+
+set.seed(12072025)
+for (iter in 1:n_boot){
+  
+  print(iter)
+    # resampled dataset (with replacement):
+  resampled_ids <- tps_ids[sample(1:length(tps_ids), length(tps_ids), replace=T)]
+
+  resampled_dat <- do.call(rbind, lapply(resampled_ids, function(x) {
+    tps_all[tps_all$case_name == x,]})) |> group_by(case_name, assay, rater) |> mutate(index=1:n())
+
+  for (rater_i in unique(tps_all$rater)){
+    for (assay_j in unique(tps_all$assay)){
+      i=i+1
+      
+      # get median rating across cases, then rating for a given rater:
+      tmp <- full_join(
+        resampled_dat[resampled_dat$rater != rater_i & resampled_dat$assay == assay_j,] |> 
+          group_by(case_name, index) |> summarize(median_tps = median(tps, na.rm=T), .groups="keep"),
+      
+        resampled_dat[resampled_dat$rater == rater_i & resampled_dat$assay == assay_j,],
+        by = join_by(case_name, index))
+      
+      # computing absolute agreement using intraclass correlations, rater i vs consensus:
+      results[i,"icc"] <- irr::icc(tmp[,c("median_tps","tps")], 
+                                   model="twoway", type="agreement", unit="single")$value
+      results[i,"assay"] <- assay_j
+      results[i,"rater"] <- rater_i
+      results[i,"bootstrap_no"] <- iter
+    }
+  }
+}
+
+save(results, file="bootstrapping/Bootstrapping aim 1.R")
+```
+
+
+```{r}
+load(file="bootstrapping/Bootstrapping aim 1.R")
+
+# missing some ICCs from Teh Ying Chou:
+results <- results[!is.na(results$icc),]
+
+# now find 95% confidence intervals for the difference in ICCs
+x95ci_fxn <- function(x){
+  paste0(sprintf("%0.3f",mean(x)), " (", sprintf("%0.3f",mean(x) - 1.96*sd(x)),
+         ",",sprintf("%0.3f",mean(x) + 1.96*sd(x)),")")
+}
+
+pathai_results <- results |> filter(rater == "PathAI")
+bp_results <- results |> filter(rater != "PathAI") |> group_by(bootstrap_no, assay) |> 
+  summarize(mean_BP_icc = mean(icc, na.rm=T), .groups="keep")
+
+results2 <- full_join(pathai_results, bp_results, by = join_by(assay, bootstrap_no)) |> 
+  mutate(icc_diff = icc - mean_BP_icc) |> group_by(assay) |> 
+  summarize(`Mean Consensus ICC, BLUEPRINT (95% CI)` = x95ci_fxn(mean_BP_icc),
+            `Mean ICC, AIM-PDL1 (95% CI)` = x95ci_fxn(icc),
+            `Mean Difference in ICC (95% CI)` = x95ci_fxn(icc - mean_BP_icc))
+
+kable(results2, caption="Bootstrapped Mean Difference in ICC and 95% Confidence Intervals")
+
+## Number of iterations where `EndpointAIM-PDL1 - EndpointManual ≤ -0.1`
+
+kable(full_join(pathai_results, bp_results, by = join_by(assay, bootstrap_no)) |> 
+  mutate(icc_diff = icc - mean_BP_icc) |> group_by(assay) |> 
+  summarize(`Number of Iterations`=n(), 
+            `Noninferior (> -0.1)`= sum(icc - mean_BP_icc > -0.1),
+            `Inferior (≤ -0.1)` = sum(icc - mean_BP_icc <= -0.1),
+            `Proportion Inferior`= `Inferior (≤ -0.1)`/n()),
+  caption="Number of iterations where EndpointAIM-PDL1 - EndpointManual ≤ -0.1")
+```
+
+# PD-L1 Positivity Thresholded Predictions (e.g., 1%, 50%), AIM-PDL1 versus BLUEPRINT Consensus
+
+BLUEPRINT Consensus = average tps score across all BP pathologists. 
+
+* Overall Percent Agreement (OPA)
+* Positive Percent Agreement (PPA)
+  * (Number BP consensus+ AND PathAI+ / total BP consensus+)
+* Negative Percent Agreement (NPA) 
+  * (Number BP consensus- AND PathAI- / total BP consensus-)
+
+```{r}
+tps_consensus <- tps_all |> filter(rater != "PathAI") |> group_by(case_name, assay) |> 
+  summarize(consensus_tps = mean(tps, na.rm=T), .groups="keep") |> mutate(
+    consensus_ge1 = consensus_tps >= 1,
+    consensus_ge50 = consensus_tps >= 50)
+
+tps_pathai <- tps_pathai |> mutate(pathai_ge1 = tps >= 1, pathai_ge50 = tps >= 50)
+
+tps_ccd <- full_join(
+  tps_pathai[,c("case_name", "assay", "tps", "pathai_ge1", "pathai_ge50")],
+  tps_consensus, by = join_by(case_name, assay))
+
+agreement_stat_fxn <- function(pathai, consensus){
+  # table
+  tp = sum(pathai & consensus, na.rm=T)
+  tn = sum(!pathai & !consensus, na.rm=T)
+  fp = sum(pathai & !consensus, na.rm=T)
+  fn = sum(!pathai & consensus, na.rm=T)
+  
+  c("Percent Absolute Agreement"=paste0(sprintf("%0.1f",(tp + tn)*100/(tp + tn + fp + fn)),"%"),
+  "Positive Percent Agreement"=paste0(sprintf("%0.1f",(tp)*100/(tp + fn)),"%"),
+  "Negative Percent Agreement"=paste0(sprintf("%0.1f",(tn)*100/(tn + fp)),"%"))
+}
+
+agree_tab <- NULL
+
+for (assay in unique(tps_ccd$assay)){
+  agree_tab <- rbind(agree_tab, 
+  cbind("Assay"=assay, "Cutoff"=c("Cutoff >= 1%", "Cutoff >= 50%"), rbind(
+  agreement_stat_fxn(tps_ccd$pathai_ge1[tps_ccd$assay == assay], 
+                     tps_ccd$consensus_ge1[tps_ccd$assay == assay]),
+  agreement_stat_fxn(tps_ccd$pathai_ge50[tps_ccd$assay == assay], 
+                     tps_ccd$consensus_ge50[tps_ccd$assay == assay]))))
+}
+
+kable(data.frame(agree_tab, check.names=F) |> arrange(Cutoff),
+  caption="Agreement, AIM-PDL1 versus BLUEPRINT Consensus (reference)")
+```
+
+# New April 30: confidence intervals
+
+```{r, eval=T}
+agreement_stat_fxn1 <- function(pathai, consensus){
+  # table
+  tp = sum(pathai & consensus, na.rm=T)
+  tn = sum(!pathai & !consensus, na.rm=T)
+  fp = sum(pathai & !consensus, na.rm=T)
+  fn = sum(!pathai & consensus, na.rm=T)
+  
+  c("TP"=tp, "TN"=tn, "FP"=fp, "FN"=fn,
+  "Percent Absolute Agreement"=(tp + tn)*100/(tp + tn + fp + fn),
+  "Positive Percent Agreement"=(tp)*100/(tp + fn),
+  "Negative Percent Agreement"=(tn)*100/(tn + fp))
+}
+
+n_boot = 5000
+tps_ids <- unique(tps_all$case_name)
+agree_tab_boot <- NULL
+# raters <- unique(tps_all$rater)
+# assays <- unique(tps_all$assay)
+# n_combinations <- length(raters) * length(assays)
+
+
+set.seed(04302026)
+for (i in 1:n_boot){
+  print(i)
+  
+    # resampled dataset (with replacement):
+  resampled_ids <- tps_ids[sample(1:length(tps_ids), length(tps_ids), replace=T)]
+  new_id <- 1:length(tps_ids)
+  
+  resampled_list <- lapply(resampled_ids, function(x) {
+    tps_all[tps_all$case_name == x,]})
+  
+  resampled_list <- lapply(1:length(resampled_list), function(i){
+    resampled_list[[i]]$new_id <- i
+    return(resampled_list[[i]])})
+  
+  resampled_dat <- do.call(rbind, resampled_list) |> 
+    group_by(case_name, assay, rater) |> mutate(index=1:n())
+  
+  for (rater_tmp in unique(tps_all$rater)){
+  tps_consensus_tmp <- resampled_dat |> filter(!rater %in% c(rater_tmp,"PathAI")) |> 
+    group_by(case_name, new_id, assay) |> 
+    summarize(consensus_tps = mean(tps, na.rm=T), .groups="keep") |> mutate(
+    consensus_ge1 = consensus_tps >= 1,
+    consensus_ge50 = consensus_tps >= 50)
+
+  tps_rater_tmp <- resampled_dat |> filter(rater == rater_tmp) |> 
+    mutate(pathai_ge1 = tps >= 1, pathai_ge50 = tps >= 50) |> 
+    distinct(new_id, .keep_all = T)
+  
+  tps_ccd_tmp <- full_join(
+  tps_rater_tmp[,c("case_name", "new_id", "assay", "tps", "pathai_ge1", "pathai_ge50")],
+  tps_consensus_tmp, by = join_by(case_name, assay, new_id))
+
+  agree_tab <- NULL
+
+  for (assay in unique(tps_ccd_tmp$assay)){
+  agree_tab <- rbind(agree_tab, 
+  data.frame("Assay"=assay, "Cutoff"=c("Cutoff >= 1%", "Cutoff >= 50%"), rbind(
+  agreement_stat_fxn1(tps_ccd_tmp$pathai_ge1[tps_ccd_tmp$assay == assay], 
+                     tps_ccd_tmp$consensus_ge1[tps_ccd_tmp$assay == assay]),
+  agreement_stat_fxn1(tps_ccd_tmp$pathai_ge50[tps_ccd_tmp$assay == assay], 
+                     tps_ccd_tmp$consensus_ge50[tps_ccd_tmp$assay == assay]))))
+  }
+  
+  agree_tab_boot <- rbind(
+    agree_tab_boot, agree_tab |> mutate(iteration=i, rater = rater_tmp))
+}
+}
+
+agree_tab_boot
+
+save(agree_tab_boot, file="bootstrapping/Bootstrapping agreement CIs.R")
+
+```
+
+
+```{r}
+
+load(file="bootstrapping/Bootstrapping agreement CIs.R")
+
+# agree_tab_boot |> mutate(group = ifelse(rater == "PathAI", "PathAI", "BLUEPRINT")) |> 
+#   group_by(group, iteration, Assay, Cutoff) |> summarize(
+#   `Mean Percent Absolute Agreement` = mean(Percent.Absolute.Agreement, na.rm=T),
+#   `Mean Positive Percent Agreement` = mean(Positive.Percent.Agreement, na.rm=T),
+#   `Mean Negative Percent Agreement` = mean(Negative.Percent.Agreement, na.rm=T)) |> 
+#   filter(Cutoff == "Cutoff >= 1%") |> 
+#   ggplot(aes(x=`Mean Percent Absolute Agreement`, fill=group)) + geom_histogram() + facet_wrap(.~Assay) 
+
+qfxn <- function(x, q) sprintf("%0.1f", quantile(x, q, na.rm=T))
+
+kable(agree_tab_boot |> mutate(group = ifelse(rater == "PathAI", "PathAI", "BLUEPRINT")) |> 
+  group_by(group, iteration, Assay, Cutoff) |> summarize(
+  `meanPAA` = mean(Percent.Absolute.Agreement, na.rm=T),
+  `meanPPA` = mean(Positive.Percent.Agreement, na.rm=T),
+  `meanNPA` = mean(Negative.Percent.Agreement, na.rm=T)) |> 
+  group_by(group, Assay, Cutoff) |> summarize(
+  `Mean Percent Absolute Agreement (95% CI)` = paste0(
+    qfxn(meanPAA, .5)," (",qfxn(meanPAA, .025),",",qfxn(meanPAA, .975),")"),
+  `Mean Positive Percent Agreement (95% CI)` = paste0(
+    qfxn(meanPPA, .5)," (",qfxn(meanPPA, .025),",",qfxn(meanPPA, .975),")"),
+  `Mean Negative Percent Agreement (95% CI)` = paste0(
+    qfxn(meanNPA, .5)," (",qfxn(meanNPA, .025),",",qfxn(meanNPA, .975),")")
+  ))
+
+```
+
+# New May 25th: Bootstrapped differences in Percent Agreement (PathAI % – mean BLUEPRINT % across pathologists) with 95% confidence intervals
+
+ * Positive numbers indicate that PathAI had higher % agreement than the average BLUEPRINT pathologist
+
+
+```{r, include=F}
+
+# new May 25 -- CIs on the difference between PathAI and consensus?
+# for each iteration, we have one PathAI measurement and 24 pathologist measurements. 
+# first, we average across all pathologists
+
+tab_boot_cis_percent <- agree_tab_boot |> mutate(group = ifelse(rater == "PathAI", "PathAI", "BLUEPRINT")) |> 
+  group_by(group, iteration, Assay, Cutoff) |> summarize(
+  `meanPAA` = mean(Percent.Absolute.Agreement, na.rm=T),
+  `meanPPA` = mean(Positive.Percent.Agreement, na.rm=T),
+  `meanNPA` = mean(Negative.Percent.Agreement, na.rm=T)) |> 
+
+# then pivot wider by group
+  pivot_longer(cols=c(meanPAA, meanPPA, meanNPA)) |> 
+  pivot_wider(names_from=group, values_from=value) 
+
+tab_boot_cis_percent |> pivot_longer(cols=c(BLUEPRINT, PathAI), names_to="group") |>
+  filter(Assay == "22C3" & Cutoff == "Cutoff >= 1%" & name == "meanPAA") |> 
+  ggplot(aes(x=value, fill=group)) + geom_density(alpha=0.5)
+
+tab_boot_cis_percent |> pivot_longer(cols=c(BLUEPRINT, PathAI), names_to="group") |>
+  filter(Cutoff == "Cutoff >= 1%" & name == "meanPAA") |> 
+  ggplot(aes(x=value, fill=group)) + geom_density(alpha=0.5) + facet_wrap(.~Assay)
+
+# take the difference
+tab_boot_cis_percent <- tab_boot_cis_percent |> mutate(difference = PathAI - BLUEPRINT) 
+
+# for 22C3 cutoff 1 PAA, mean diff should be like 88-68=20
+tab_boot_cis_percent |> filter(Cutoff == "Cutoff >= 1%" & name == "meanPAA") |> 
+  ggplot(aes(x=difference)) + geom_histogram(fill="grey50") + facet_wrap(.~Assay)
+
+# group across iterations and summarize
+tab_boot_cis_percent <- tab_boot_cis_percent |> group_by(Assay, Cutoff, name) |> 
+  summarize(difference_mean = paste0(
+    qfxn(difference, .5)," (",qfxn(difference, .025),",", qfxn(difference, .975),")")) |> 
+  pivot_wider(names_from=name, values_from=difference_mean) |> 
+  select(Assay, Cutoff, meanPAA, meanPPA, meanNPA)
+
+names(tab_boot_cis_percent)[3:5] <- c("Difference in Mean Percent Absolute Agreement (95% CI)",
+                   "Difference in Mean Positive Percent Agreement (95% CI)",
+                   "Difference in Mean Negative Percent Agreement (95% CI)")
+```
+
+```{r}
+kable(tab_boot_cis_percent)
+```
+
+
+\newpage
+
+#  Agreement, Each Pathologist vs leave-one-out BLUEPRINT consensus (reference)
+
+Want to directly compare agreement between BLUEPRINT consensus and individual pathologist ratings at each clinical cutoff.
+
+* First computed agreement between each pathologist's ratings versus the mean score per case of the remaining BLUEPRINT pathologists (leave-one-out consensus). Obtained agreement stats for every individual pathologist. 
+* Then took the mean of those agreement statistics across pathologists. 
+* Excluded AIM-PDL1 from all calculations here. 
+* 95% confidence intervals from 
+
+```{r}
+agreement_stat_fxn2 <- function(rater_i){
+  tmp <- full_join(
+  tps_all |> filter(rater  == rater_i) |> mutate(path_ge1 = tps >= 1, path_ge50 = tps >= 50),
+  tps_all |> filter(!rater %in% c("PathAI",rater_i)) |> group_by(case_name, assay) |> 
+    summarize(consensus_tps = mean(tps, na.rm=T), .groups="keep") |> mutate(
+      consensus_ge1 = consensus_tps >= 1, consensus_ge50 = consensus_tps >= 50), 
+  by = join_by(case_name, assay)) |> 
+    pivot_longer(c("path_ge1","path_ge50","consensus_ge1","consensus_ge50")) |> 
+    separate(name, sep="_", into=c("group", "cutoff")) |> 
+    pivot_wider(names_from=group, values_from=value)
+  
+  data.frame(tmp |> group_by(cutoff, assay) |> summarize(
+    n=n(), 
+    rater=unique(rater), 
+    tp = sum(path & consensus, na.rm=T),
+    tn = sum(!path & !consensus, na.rm=T),
+    fp = sum(path & !consensus, na.rm=T),
+    fn = sum(!path & consensus, na.rm=T),
+    "Percent Absolute Agreement"=(tp + tn)*100/(tp + tn + fp + fn),
+    "Positive Percent Agreement"=(tp)*100/(tp + fn),
+    "Negative Percent Agreement"=(tn)*100/(tn + fp),
+    .groups="keep"))[,c(1:2,4,9:11)]
+}
+
+agree_tab2 <- 
+do.call(rbind, lapply(unique(tps_all$rater[!tps_all$rater %in% "PathAI"]), agreement_stat_fxn2)) |>
+  mutate(cutoff = recode(cutoff, ge1="Cutoff >= 1%", ge50="Cutoff >= 50%")) |> 
+  group_by(cutoff, assay) |> summarize(
+  `Mean Percent Absolute Agreement (95% CI)` = mean(Percent.Absolute.Agreement, na.rm=T),
+  `Mean Positive Percent Agreement (95% CI)` = mean(Positive.Percent.Agreement, na.rm=T),
+  `Mean Negative Percent Agreement (95% CI)` = mean(Negative.Percent.Agreement, na.rm=T))
+
+kable(data.frame(agree_tab2, check.names=F) |> arrange(cutoff), digits=1, 
+  caption="Mean Agreement, Each Pathologist versus BLUEPRINT Consensus (reference)")
+```
+
+## NEW Sept 2026: Confusion matrix for pathAI vs consensus
+
+```{r, include=T}
+table("PATH GE 1"=tps_ccd$pathai_ge1, "CON GE 1"=tps_ccd$consensus_ge1, useNA="always")
+table("PATH GE 50"=tps_ccd$pathai_ge50, "CON GE 50"=tps_ccd$consensus_ge50)
+```
+
+
+\newpage
+
+# Exploratory analysis: agreement between AIM-PDL1 and BLUEPRINT in ONLY cases above 0% staining
+
+Rationale: agreement stats in the entire sample are quite high, in part because many cases had no staining (and are therefore very easy to score). I am re-running the intra-class correlations only in cases where **at least 3 pathologists** in BLUEPRINT (not including AIM-PDL1) rated >=1%, to investigate agreement in cases that require more of a judgement call. 
+
+```{r}
+atleastone <- 
+  tps_all |> filter(rater != "PathAI") |> group_by(case_name, assay) |> 
+  summarize(n=n(), atleastone = sum(tps >= 1, na.rm=T), .groups="keep") |> 
+  filter(atleastone >= 3)
+
+kable(atleastone |> group_by(assay) |> summarize(
+  `Number of cases analyzed`=n(), 
+  `Percent of all cases`=paste0(round(n()*100/93), "%"), .groups="keep"))
+  
+icc_list2 <- vector(mode = "list", length = 120)
+i=0
+
+for (rater_i in unique(tps_all$rater)){
+  for (assay_j in unique(tps_all$assay)){
+    i=i+1
+    
+    # list of cases for assay_j:
+    cases_tmp <- atleastone$case_name[atleastone$assay == assay_j]
+    
+    # join median of all other ratings with rater i:
+    tmp <- full_join(
+      tps_all |> filter(!rater %in% c(rater_i,"PathAI") & assay == assay_j & 
+                          case_name %in% cases_tmp) |> group_by(case_name) |> 
+        summarize(n=sum(!is.na(tps), na.rm=T), median_tps=median(tps, na.rm=T), 
+                  .groups="keep"),
+        tps_all |> filter(rater == rater_i & assay == assay_j & 
+                          case_name %in% cases_tmp) |> select(case_name, tps),
+        by = join_by(case_name)) |> filter(!is.na(tps))
+  
+    # absolute agreement, rater i vs consensus:
+    icc_list2[[i]] <- list(
+      "icc"=irr::icc(tmp[,c("median_tps","tps")], model="twoway", type="agreement", unit="single"),
+      "assay"=assay_j,
+      "rater"=rater_i)
+  }
+}
+
+iccs_allraters2 <- data.frame(do.call(rbind, lapply(icc_list2, combine_iccs_fxn)))
+names(iccs_allraters2) <- c("assay","rater","icc_stat","ICC_95_CI")
+iccs_allraters2$icc_stat <- as.numeric(iccs_allraters2$icc_stat)
+
+kable(iccs_allraters2 |> select(!icc_stat) |> 
+        pivot_wider(names_from=assay, values_from=ICC_95_CI),
+      caption="Intra-class correlations, Leave-One-Out Consensus, non-zero cases only")
+
+# Endpoint manual: average ICC across pathologists, per assay:
+kable(iccs_allraters2 |> mutate(group=ifelse(rater=="PathAI", "PathAI", "BP")) |> group_by(assay, group) |> 
+  summarize(avg_icc = mean(icc_stat, na.rm=T)) |> 
+  pivot_wider(names_from=group, values_from=avg_icc) |> 
+  mutate(`PathAI - BP` = PathAI - BP), digits=3,
+  caption="Comparison of average BP ICCs (EndpointManual) to PathAI ICCs (EndpointAIM-PDL1), non-zero cases only")
+ 
+```
+
+
+```{r, eval=T}
+tps_atleastone <- tps_all |> inner_join(atleastone)
+
+# Pre-calculate dimensions
+n_boot <- 5000
+tps_ids <- unique(tps_atleastone$case_name)
+raters <- unique(tps_atleastone$rater)
+assays <- unique(tps_atleastone$assay)
+n_combinations <- length(raters) * length(assays)
+i=0
+
+# Pre-allocate a data frame (much more efficient than a list of lists)
+results <- data.frame(
+  icc = numeric(n_boot * n_combinations),
+  assay = character(n_boot * n_combinations),
+  rater = character(n_boot * n_combinations),
+  bootstrap_no = integer(n_boot * n_combinations),
+  stringsAsFactors = FALSE
+)
+tic() 
+
+set.seed(04222026)
+for (iter in 1:n_boot){
+  
+  print(iter)
+    # resampled dataset (with replacement):
+  resampled_ids <- tps_ids[sample(1:length(tps_ids), length(tps_ids), replace=T)]
+
+  resampled_dat <- do.call(rbind, lapply(resampled_ids, function(x) {
+    tps_atleastone[tps_atleastone$case_name == x,]})) |> 
+    group_by(case_name, assay, rater) |> mutate(index=1:n())
+
+  for (rater_i in unique(tps_atleastone$rater)){
+    for (assay_j in unique(tps_atleastone$assay)){
+      i=i+1
+      
+      # get median rating across cases, then rating for a given rater:
+      tmp <- full_join(
+        resampled_dat[resampled_dat$rater != rater_i & resampled_dat$assay == assay_j,] |> 
+          group_by(case_name, index) |> summarize(median_tps = median(tps, na.rm=T), .groups="keep"),
+      
+        resampled_dat[resampled_dat$rater == rater_i & resampled_dat$assay == assay_j,],
+        by = join_by(case_name, index))
+      
+      # computing absolute agreement using intraclass correlations, rater i vs consensus:
+      results[i,"icc"] <- irr::icc(tmp[,c("median_tps","tps")], 
+                                   model="twoway", type="agreement", unit="single")$value
+      results[i,"assay"] <- assay_j
+      results[i,"rater"] <- rater_i
+      results[i,"bootstrap_no"] <- iter
+    }
+  }
+}
+
+save(results, file="bootstrapping/Bootstrapping aim 1_nonzero.R")
+```
+
+
+```{r}
+load(file="bootstrapping/Bootstrapping aim 1_nonzero.R")
+
+# missing some ICCs from Teh Ying Chou:
+results <- results[!is.na(results$icc),]
+
+pathai_results <- results |> filter(rater == "PathAI")
+bp_results <- results |> filter(rater != "PathAI") |> group_by(bootstrap_no, assay) |> 
+  summarize(mean_BP_icc = mean(icc, na.rm=T), .groups="keep")
+
+results2_nonzero <- full_join(pathai_results, bp_results, by = join_by(assay, bootstrap_no)) |> 
+  mutate(icc_diff = icc - mean_BP_icc) |> group_by(assay) |> 
+  summarize(`Mean Consensus ICC, BLUEPRINT (95% CI)` = x95ci_fxn(mean_BP_icc),
+            `Mean ICC, AIM-PDL1 (95% CI)` = x95ci_fxn(icc),
+            `Mean Difference in ICC (95% CI)` = x95ci_fxn(icc - mean_BP_icc))
+
+kable(results2_nonzero, caption="Bootstrapped Mean Difference in ICC and 95% Confidence Intervals")
+
+## Number of iterations where `EndpointAIM-PDL1 - EndpointManual ≤ -0.1`
+
+kable(full_join(pathai_results, bp_results, by = join_by(assay, bootstrap_no)) |> 
+  mutate(icc_diff = icc - mean_BP_icc) |> group_by(assay) |> 
+  summarize(`Number of Iterations`=n(), 
+            `Noninferior (> -0.1)`= sum(icc - mean_BP_icc > -0.1),
+            `Inferior (≤ -0.1)` = sum(icc - mean_BP_icc <= -0.1),
+            `Proportion Inferior`= `Inferior (≤ -0.1)`/n()),
+  caption="Number of iterations where EndpointAIM-PDL1 - EndpointManual ≤ -0.1")
+```
